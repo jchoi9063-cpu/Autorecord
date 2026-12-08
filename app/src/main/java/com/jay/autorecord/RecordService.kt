@@ -16,16 +16,15 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
-import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
+import java.util.concurrent.LinkedBlockingQueue
 import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
  * 하루 종일 켜 두는 녹음 서비스.
- * 소리를 파일로 남기지 않고, 말소리가 들릴 때만 음성 인식기에 넘겨 글자로 바꾼다.
- * 조용할 때는 소리 크기만 재고 버리므로 그동안은 CPU를 거의 쓰지 않는다.
+ * 소리를 파일로 남기지 않는다. 말소리가 들리는 구간만 메모리에 모았다가,
+ * 말이 끊기면 그 토막을 음성 인식기에 넘겨 글자로 바꾸고 소리는 버린다.
+ * 조용할 때는 소리 크기만 재므로 그동안은 CPU를 거의 쓰지 않는다.
  */
 class RecordService : Service() {
 
@@ -39,7 +38,10 @@ class RecordService : Service() {
         private const val RATE = 16000
         private const val FRAME = 1600                 // 0.1초
         private const val PRE_ROLL_FRAMES = 5          // 말 시작 앞 0.5초를 같이 넘긴다
-        private const val HANGOVER_FRAMES = 15         // 1.5초 조용하면 한 문장 끝
+        private const val HANGOVER_FRAMES = 10         // 1초 조용하면 한 토막 끝
+        private const val MIN_LOUD_FRAMES = 4          // 말소리가 0.4초도 안 되면 잡음으로 보고 버린다
+        private const val MAX_SEGMENT = RATE * 20      // 한 토막은 최대 20초
+        private const val MAX_QUEUE = 20               // 밀린 토막이 너무 많으면 새 토막은 버린다
         private const val FLUSH_MS = 10 * 60 * 1000L   // 10분마다 파일로 내보내기
     }
 
@@ -83,7 +85,7 @@ class RecordService : Service() {
 
     override fun onDestroy() {
         stop = true
-        worker?.join(10000)
+        worker?.join(15000)
         worker = null
         running = false
         wakeLock?.let { if (it.isHeld) it.release() }
@@ -110,35 +112,57 @@ class RecordService : Service() {
 
     private fun loop() {
         var rec: AudioRecord? = null
-        var model: Model? = null
-        var recognizer: Recognizer? = null
+        var asr: Asr? = null
+        var decoder: Thread? = null
+        val queue = LinkedBlockingQueue<FloatArray>()
         try {
-            model = Model(ModelStore.dir(this).absolutePath)
-            recognizer = Recognizer(model, RATE.toFloat())
+            val engine = Asr(this)
+            asr = engine
+
+            // 인식은 따로 스레드에서 한다. 인식하는 동안에도 마이크는 계속 듣는다.
+            decoder = Thread({
+                while (true) {
+                    val samples = queue.take()
+                    if (samples.isEmpty()) break   // 끝내라는 신호
+                    try {
+                        val text = engine.transcribe(samples)
+                        if (text.isNotEmpty()) {
+                            TextStore.append(this, text)
+                            lastLine = text
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "transcribe failed", e)
+                    }
+                }
+            }, "AutoRecordDecoder").apply { start() }
 
             val minBuf = AudioRecord.getMinBufferSize(
                 RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
             )
-            rec = AudioRecord(
+            val recorder = AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                max(minBuf, FRAME * 2 * 4)
+                max(minBuf, FRAME * 2 * 10)
             )
-            if (rec.state != AudioRecord.STATE_INITIALIZED) error("마이크를 열지 못했어요")
-            rec.startRecording()
+            rec = recorder
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) error("마이크를 열지 못했어요")
+            recorder.startRecording()
             TextStore.cleanup(this)
 
             val buf = ShortArray(FRAME)
             val preRoll = ArrayDeque<ShortArray>()
+            val segment = ShortArray(MAX_SEGMENT)
+            var segLen = 0
+            var loudFrames = 0
             var noise = 300.0          // 주변 소음 크기 추정값
             var speaking = false
             var quietFrames = 0
             var lastFlush = SystemClock.elapsedRealtime()
 
             while (!stop) {
-                val n = rec.read(buf, 0, FRAME)
+                val n = recorder.read(buf, 0, FRAME)
                 if (n <= 0) {
                     Thread.sleep(50)
                     continue
@@ -156,23 +180,42 @@ class RecordService : Service() {
                 noise = if (loud) noise * 0.995 + rms * 0.005 else noise * 0.95 + rms * 0.05
                 if (noise < 100.0) noise = 100.0
 
+                var endSegment = false
                 if (speaking) {
-                    feed(recognizer, buf, n)
+                    val room = minOf(n, MAX_SEGMENT - segLen)
+                    System.arraycopy(buf, 0, segment, segLen, room)
+                    segLen += room
                     if (loud) {
                         quietFrames = 0
+                        loudFrames++
                     } else if (++quietFrames >= HANGOVER_FRAMES) {
-                        speaking = false
-                        emit(recognizer.finalResult)
+                        endSegment = true
                     }
+                    if (segLen >= MAX_SEGMENT) endSegment = true
                 } else if (loud) {
                     speaking = true
                     quietFrames = 0
-                    for (p in preRoll) feed(recognizer, p, p.size)
+                    loudFrames = 1
+                    segLen = 0
+                    for (p in preRoll) {
+                        System.arraycopy(p, 0, segment, segLen, p.size)
+                        segLen += p.size
+                    }
                     preRoll.clear()
-                    feed(recognizer, buf, n)
+                    System.arraycopy(buf, 0, segment, segLen, n)
+                    segLen += n
                 } else {
                     preRoll.addLast(buf.copyOf(n))
                     if (preRoll.size > PRE_ROLL_FRAMES) preRoll.removeFirst()
+                }
+
+                if (endSegment) {
+                    speaking = false
+                    if (loudFrames >= MIN_LOUD_FRAMES && queue.size < MAX_QUEUE) {
+                        queue.put(FloatArray(segLen) { segment[it] / 32768.0f })
+                    }
+                    segLen = 0
+                    loudFrames = 0
                 }
 
                 val now = SystemClock.elapsedRealtime()
@@ -182,10 +225,9 @@ class RecordService : Service() {
                     lastFlush = now
                     // 새 통화 녹음이 있으면 따로 스레드에서 글자로 바꾼다 (마이크 쪽은 계속 돈다)
                     if (callThread?.isAlive != true) {
-                        val m = model!!
                         callThread = Thread({
                             try {
-                                CallTranscriber.run(this, m) { stop }
+                                CallTranscriber.run(this, engine) { stop }
                             } catch (e: Exception) {
                                 Log.e(TAG, "call transcriber failed", e)
                             }
@@ -193,40 +235,30 @@ class RecordService : Service() {
                     }
                 }
             }
-            emit(recognizer.finalResult)
+
+            // 멈출 때 말하던 중이었으면 그 토막까지 넘긴다
+            if (speaking && loudFrames >= MIN_LOUD_FRAMES) {
+                queue.put(FloatArray(segLen) { segment[it] / 32768.0f })
+            }
         } catch (e: Exception) {
             Log.e(TAG, "record loop failed", e)
             lastError = "녹음이 멈췄어요: ${e.message}"
         } finally {
             try { rec?.stop() } catch (_: Exception) {}
             rec?.release()
-            try { recognizer?.close() } catch (_: Exception) {}
-            // 통화 녹음 변환이 모델을 쓰고 있으면 끝날 때까지 기다린 뒤 닫는다
+            // 밀린 토막을 마저 인식하게 한 뒤 인식 스레드를 끝낸다
+            queue.put(FloatArray(0))
+            try { decoder?.join() } catch (_: Exception) {}
+            // 통화 녹음 변환이 인식기를 쓰고 있으면 끝날 때까지 기다린 뒤 닫는다
             val wasStop = stop
             stop = true
             try { callThread?.join() } catch (_: Exception) {}
             callThread = null
             stop = wasStop
-            try { model?.close() } catch (_: Exception) {}
+            try { asr?.release() } catch (_: Exception) {}
             TextStore.flush(this)
             running = false
             if (!stop) stopSelf()
         }
-    }
-
-    private fun feed(recognizer: Recognizer, data: ShortArray, len: Int) {
-        if (recognizer.acceptWaveForm(data, len)) emit(recognizer.result)
-    }
-
-    private fun emit(json: String?) {
-        if (json.isNullOrEmpty()) return
-        val text = try {
-            JSONObject(json).optString("text").trim()
-        } catch (_: Exception) {
-            ""
-        }
-        if (text.isEmpty()) return
-        TextStore.append(this, text)
-        lastLine = text
     }
 }

@@ -11,8 +11,12 @@ android {
         applicationId = "com.jay.autorecord"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
+        // 요즘 폰은 전부 arm64 라서 그것만 넣어 설치 파일 크기를 줄인다
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     // 매번 같은 서명으로 빌드해서, 새 버전을 기존 앱 위에 덮어 설치할 수 있게 한다
@@ -35,7 +39,6 @@ android {
 }
 
 dependencies {
-    // 폰 안에서 돌아가는 음성 인식 (Vosk)
-    implementation("net.java.dev.jna:jna:5.13.0@aar")
-    implementation("com.alphacephei:vosk-android:0.3.47@aar")
+    // 폰 안에서 돌아가는 음성 인식 (sherpa-onnx). 빌드할 때 app/libs 로 내려받는다.
+    implementation(files("libs/sherpa-onnx-2.0.3.aar"))
 }

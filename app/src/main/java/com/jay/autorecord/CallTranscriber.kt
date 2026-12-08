@@ -11,9 +11,6 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
-import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
 import java.nio.ByteOrder
 
 /**
@@ -25,14 +22,15 @@ object CallTranscriber {
     private const val TAG = "AutoRecord"
     private const val PREFS = "calls"
     private const val KEY_LAST = "lastAddedSec"
-    private const val RATE = 16000
+    private const val RATE = Asr.RATE
+    private const val CHUNK = RATE * 20   // 20초씩 끊어서 인식한다
 
     fun permission(): String =
         if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO
         else Manifest.permission.READ_EXTERNAL_STORAGE
 
     /** 백그라운드 스레드에서 부를 것. */
-    fun run(ctx: Context, model: Model, stopped: () -> Boolean) {
+    fun run(ctx: Context, asr: Asr, stopped: () -> Boolean) {
         if (ctx.checkSelfPermission(permission()) != PackageManager.PERMISSION_GRANTED) return
 
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -74,7 +72,7 @@ object CallTranscriber {
             if (stopped()) return
             val uri = ContentUris.withAppendedId(collection, item.id)
             val text = try {
-                transcribe(ctx, uri, model, stopped) ?: return   // 중간에 멈춤: 다음에 다시
+                transcribe(ctx, uri, asr, stopped) ?: return   // 중간에 멈춤: 다음에 다시
             } catch (e: Exception) {
                 Log.e(TAG, "call transcribe failed: ${item.name}", e)
                 ""   // 못 읽는 파일은 건너뛴다
@@ -85,10 +83,9 @@ object CallTranscriber {
     }
 
     /** 멈춤 요청으로 끝나면 null. */
-    private fun transcribe(ctx: Context, uri: Uri, model: Model, stopped: () -> Boolean): String? {
+    private fun transcribe(ctx: Context, uri: Uri, asr: Asr, stopped: () -> Boolean): String? {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
-        var recognizer: Recognizer? = null
         try {
             extractor.setDataSource(ctx, uri, null)
             var track = -1
@@ -109,8 +106,9 @@ object CallTranscriber {
             codec.configure(format, null, null, 0)
             codec.start()
 
-            recognizer = Recognizer(model, RATE.toFloat())
             val out = StringBuilder()
+            val chunk = FloatArray(CHUNK)
+            var chunkLen = 0
             var srcRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             val info = MediaCodec.BufferInfo()
@@ -181,31 +179,28 @@ object CallTranscriber {
                             data = res.copyOf(count)
                         }
 
-                        if (data.isNotEmpty() && recognizer.acceptWaveForm(data, data.size)) {
-                            addText(out, recognizer.result)
+                        var pos = 0
+                        while (pos < data.size) {
+                            val take = minOf(data.size - pos, CHUNK - chunkLen)
+                            for (k in 0 until take) chunk[chunkLen + k] = data[pos + k] / 32768.0f
+                            chunkLen += take
+                            pos += take
+                            if (chunkLen == CHUNK) {
+                                out.append(asr.transcribe(chunk)).append(' ')
+                                chunkLen = 0
+                            }
                         }
                     }
                     codec.releaseOutputBuffer(outIdx, false)
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                 }
             }
-            addText(out, recognizer.finalResult)
+            if (chunkLen > RATE / 2) out.append(asr.transcribe(chunk.copyOf(chunkLen)))
             return out.toString().trim()
         } finally {
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
-            try { recognizer?.close() } catch (_: Exception) {}
             extractor.release()
         }
-    }
-
-    private fun addText(out: StringBuilder, json: String?) {
-        if (json.isNullOrEmpty()) return
-        val text = try {
-            JSONObject(json).optString("text").trim()
-        } catch (_: Exception) {
-            ""
-        }
-        if (text.isNotEmpty()) out.append(text).append(' ')
     }
 }

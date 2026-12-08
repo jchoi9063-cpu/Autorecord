@@ -5,45 +5,61 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.zip.ZipInputStream
 
-/** 한국어 음성 인식 모델(약 82MB)을 처음 한 번 내려받아 앱 안에 풀어 둔다. */
+/** 한국어 음성 인식 모델(약 85MB)을 처음 한 번 내려받아 앱 안에 둔다. */
 object ModelStore {
-    private const val MODEL_NAME = "vosk-model-small-ko-0.22"
-    private const val MODEL_URL = "https://alphacephei.com/vosk/models/$MODEL_NAME.zip"
+    private const val BASE =
+        "https://huggingface.co/k2-fsa/sherpa-onnx-zipformer-korean-2024-06-24/resolve/main/"
 
-    private fun root(ctx: Context) = File(ctx.filesDir, "model")
-    private fun marker(ctx: Context) = File(root(ctx), ".ready")
+    const val ENCODER = "encoder-epoch-99-avg-1.int8.onnx"
+    const val DECODER = "decoder-epoch-99-avg-1.onnx"
+    const val JOINER = "joiner-epoch-99-avg-1.int8.onnx"
+    const val TOKENS = "tokens.txt"
 
-    fun dir(ctx: Context) = File(root(ctx), MODEL_NAME)
+    // 진행률 계산용 대략적인 크기(바이트)
+    private val files = listOf(
+        ENCODER to 70_800_000L,
+        DECODER to 11_300_000L,
+        JOINER to 2_580_000L,
+        TOKENS to 60_000L,
+    )
 
-    fun ready(ctx: Context) = marker(ctx).exists() && dir(ctx).isDirectory
+    fun dir(ctx: Context) = File(ctx.filesDir, "model-zipformer-ko")
+    private fun marker(ctx: Context) = File(dir(ctx), ".ready")
+
+    fun ready(ctx: Context) = marker(ctx).exists()
 
     /** 백그라운드 스레드에서 부를 것. 실패하면 예외를 던진다. */
     fun download(ctx: Context, onProgress: (Int) -> Unit) {
-        val root = root(ctx)
-        root.deleteRecursively()
-        root.mkdirs()
-        val zip = File(ctx.cacheDir, "model.zip")
+        // 예전 버전이 쓰던 모델 폴더는 지워서 공간을 돌려준다
+        File(ctx.filesDir, "model").deleteRecursively()
 
-        val conn = URL(MODEL_URL).openConnection() as HttpURLConnection
-        conn.connectTimeout = 20_000
-        conn.readTimeout = 30_000
-        try {
-            if (conn.responseCode != 200) error("다운로드 실패 (HTTP ${conn.responseCode})")
-            val total = conn.contentLengthLong
-            var done = 0L
-            var lastPct = -1
-            conn.inputStream.use { input ->
-                FileOutputStream(zip).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        if (total > 0) {
-                            val pct = (done * 100 / total).toInt()
+        val dir = dir(ctx)
+        dir.deleteRecursively()
+        dir.mkdirs()
+
+        val total = files.sumOf { it.second }
+        var doneBefore = 0L
+        var lastPct = -1
+        for ((name, approx) in files) {
+            val target = File(dir, name)
+            val tmp = File(dir, "$name.part")
+            val conn = URL(BASE + name).openConnection() as HttpURLConnection
+            conn.connectTimeout = 20_000
+            conn.readTimeout = 30_000
+            conn.instanceFollowRedirects = true
+            try {
+                if (conn.responseCode != 200) error("다운로드 실패 ($name, HTTP ${conn.responseCode})")
+                var done = 0L
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmp).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            val pct = ((doneBefore + minOf(done, approx)) * 100 / total).toInt()
                             if (pct != lastPct) {
                                 lastPct = pct
                                 onProgress(pct)
@@ -51,28 +67,13 @@ object ModelStore {
                         }
                     }
                 }
+                if (done == 0L) error("빈 파일을 받았어요 ($name)")
+            } finally {
+                conn.disconnect()
             }
-        } finally {
-            conn.disconnect()
+            if (!tmp.renameTo(target)) error("파일을 저장하지 못했어요 ($name)")
+            doneBefore += approx
         }
-
-        val rootPath = root.canonicalPath + File.separator
-        ZipInputStream(zip.inputStream().buffered()).use { zin ->
-            while (true) {
-                val entry = zin.nextEntry ?: break
-                val target = File(root, entry.name)
-                // 압축 파일이 폴더 밖으로 쓰지 못하게 막는다
-                if (!target.canonicalPath.startsWith(rootPath)) error("잘못된 압축 파일")
-                if (entry.isDirectory) {
-                    target.mkdirs()
-                } else {
-                    target.parentFile?.mkdirs()
-                    FileOutputStream(target).use { zin.copyTo(it) }
-                }
-            }
-        }
-        zip.delete()
-        if (!dir(ctx).isDirectory) error("모델 폴더를 찾지 못했어요")
         marker(ctx).writeText("ok")
     }
 }

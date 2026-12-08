@@ -43,7 +43,7 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, pad)
         }
         modelButton = Button(this).apply {
-            text = "인식 모델 받기 (약 82MB, 와이파이 권장)"
+            text = "인식 모델 받기 (약 85MB, 와이파이 권장)"
             setOnClickListener { startDownload() }
         }
         recordButton = Button(this).apply {
