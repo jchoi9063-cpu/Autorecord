@@ -15,6 +15,16 @@ android {
         versionName = "1.0"
     }
 
+    // 매번 같은 서명으로 빌드해서, 새 버전을 기존 앱 위에 덮어 설치할 수 있게 한다
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
