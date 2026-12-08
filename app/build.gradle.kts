@@ -11,8 +11,8 @@ android {
         applicationId = "com.jay.autorecord"
         minSdk = 29
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "3.0"
         // 요즘 폰은 전부 arm64 라서 그것만 넣어 설치 파일 크기를 줄인다
         ndk {
             abiFilters += "arm64-v8a"

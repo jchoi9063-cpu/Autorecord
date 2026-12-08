@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -16,11 +17,12 @@ import android.widget.TextView
 class MainActivity : Activity() {
 
     private lateinit var status: TextView
-    private lateinit var modelButton: Button
+    private lateinit var topButton: Button
+    private lateinit var lightButton: Button
     private lateinit var recordButton: Button
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var downloading = false
-    private var downloadMessage = ""
+    @Volatile private var downloadMessage = ""
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -42,15 +44,18 @@ class MainActivity : Activity() {
             textSize = 16f
             setPadding(0, 0, 0, pad)
         }
-        modelButton = Button(this).apply {
-            text = "인식 모델 받기 (약 85MB, 와이파이 권장)"
-            setOnClickListener { startDownload() }
+        topButton = Button(this).apply {
+            setOnClickListener { choose(ModelStore.TOP) }
+        }
+        lightButton = Button(this).apply {
+            setOnClickListener { choose(ModelStore.LIGHT) }
         }
         recordButton = Button(this).apply {
             setOnClickListener { toggleRecording() }
         }
         root.addView(status)
-        root.addView(modelButton)
+        root.addView(topButton)
+        root.addView(lightButton)
         root.addView(recordButton)
         setContentView(root)
 
@@ -84,20 +89,30 @@ class MainActivity : Activity() {
         if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 1)
     }
 
-    private fun startDownload() {
-        if (downloading) return
+    /** 모델을 고른다. 아직 안 받았으면 받는다(끊겼으면 이어서 받는다). */
+    private fun choose(spec: ModelStore.Spec) {
+        if (downloading || RecordService.running) return
+        ModelStore.select(this, spec)
+        if (ModelStore.ready(this, spec)) {
+            downloadMessage = ""
+            return
+        }
         downloading = true
-        downloadMessage = "모델 받는 중…"
+        downloadMessage = "${spec.label} 받는 중…"
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         Thread {
             try {
-                ModelStore.download(applicationContext) { pct ->
-                    downloadMessage = "모델 받는 중… $pct%"
+                ModelStore.download(applicationContext, spec) { pct ->
+                    downloadMessage = "${spec.label} 받는 중… $pct% (화면을 켜 두세요)"
                 }
                 downloadMessage = ""
             } catch (e: Exception) {
-                downloadMessage = "모델 받기 실패: ${e.message}"
+                downloadMessage = "받기 실패: ${e.message}\n버튼을 다시 누르면 이어서 받아요"
             } finally {
                 downloading = false
+                runOnUiThread {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
             }
         }.start()
     }
@@ -114,18 +129,31 @@ class MainActivity : Activity() {
         startForegroundService(Intent(this, RecordService::class.java))
     }
 
+    private fun buttonText(spec: ModelStore.Spec, selected: ModelStore.Spec): String {
+        val state = when {
+            spec === selected && ModelStore.ready(this, spec) -> "사용 중"
+            ModelStore.ready(this, spec) -> "받아 둠, 누르면 이걸로 바꿈"
+            else -> "누르면 받기"
+        }
+        return "${spec.label} - $state"
+    }
+
     private fun refresh() {
-        val ready = ModelStore.ready(this)
+        val selected = ModelStore.selected(this)
+        val ready = ModelStore.ready(this, selected)
         val running = RecordService.running
 
-        modelButton.isEnabled = !downloading && !running
-        modelButton.visibility = if (ready) android.view.View.GONE else android.view.View.VISIBLE
-        recordButton.isEnabled = ready
+        val canSwitch = !downloading && !running
+        topButton.isEnabled = canSwitch
+        lightButton.isEnabled = canSwitch
+        topButton.text = buttonText(ModelStore.TOP, selected)
+        lightButton.text = buttonText(ModelStore.LIGHT, selected)
+        recordButton.isEnabled = ready && !downloading
         recordButton.text = if (running) "녹음 중지" else "녹음 시작"
 
         val lines = mutableListOf<String>()
         lines += when {
-            running -> "● 녹음 켜짐"
+            running -> "● 녹음 켜짐 (${selected.label})"
             ready -> "녹음 꺼짐"
             else -> "먼저 인식 모델을 받아 주세요"
         }
