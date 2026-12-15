@@ -2,6 +2,8 @@ name: Build APK
 on:
   push:
     branches: [main]
+  # 고친 내용을 합치기 전에 빌드가 되는지 확인하고, 시험용 설치 파일을 받을 수 있게 한다
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: write
@@ -19,12 +21,19 @@ jobs:
           mkdir -p app/libs
           curl -fL --retry 3 -o app/libs/sherpa-onnx-2.0.3.aar \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-2.0.3.aar
+      - name: Download speech detection model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fL --retry 3 -o app/src/main/assets/silero_vad.onnx \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
       - run: chmod +x gradlew && ./gradlew assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: AutoRecord-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+      # "latest" 설치 파일은 main 에 합쳐진 것만 바꾼다
       - name: Publish install file
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
