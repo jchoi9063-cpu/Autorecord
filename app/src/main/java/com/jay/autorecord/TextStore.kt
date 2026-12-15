@@ -19,13 +19,22 @@ import java.util.Locale
 object TextStore {
     const val FOLDER = "AutoRecord"
     private const val KEEP_MS = 2 * 24 * 60 * 60 * 1000L   // 폰에는 이틀치만 보관
+    private const val REPEAT_MS = 3 * 60 * 1000L   // 같은 문장이 3분 안에 또 나오면 한 번만 적는다
     private val lock = Any()
+    private var lastKey = ""
+    private var lastAt = 0L
 
     private fun pending(ctx: Context) = File(ctx.filesDir, "pending.txt")
 
     fun append(ctx: Context, text: String) {
-        val time = SimpleDateFormat("HH:mm", Locale.KOREA).format(Date())
+        val now = System.currentTimeMillis()
+        val time = SimpleDateFormat("HH:mm", Locale.KOREA).format(Date(now))
+        val key = TranscriptFilter.key(text)
         synchronized(lock) {
+            // 인식기가 같은 문장을 연달아 지어내는 경우가 많아, 바로 앞 줄과 같으면 건너뛴다
+            if (key.isEmpty() || (key == lastKey && now - lastAt < REPEAT_MS)) return
+            lastKey = key
+            lastAt = now
             pending(ctx).appendText("[$time] $text\n")
         }
     }
